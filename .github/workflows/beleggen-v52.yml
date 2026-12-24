@@ -1,0 +1,116 @@
+name: Beleggen V5.2 - SEC proefimport
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: beleggen-v52
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PGHOST: aws-1-eu-west-1.pooler.supabase.com
+      PGPORT: '5432'
+      PGDATABASE: postgres
+      PGUSER: beleggen_import.uteleuconbbunqzevlzb
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /etc/ssl/certs/ca-certificates.crt
+      PGCONNECT_TIMEOUT: '20'
+    steps:
+      - name: Controleer verbinding en rechten
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -eu
+          test -n "$PGPASSWORD" || { echo "SUPABASE_DB_PASSWORD ontbreekt"; exit 1; }
+          command -v psql || { sudo apt-get update -qq && sudo apt-get install -y postgresql-client; }
+          psql -X -w -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE t text;
+          BEGIN
+            IF current_user <> 'beleggen_import' OR EXISTS (
+              SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls)
+            ) THEN RAISE EXCEPTION 'Onverwachte rol'; END IF;
+            FOREACH t IN ARRAY ARRAY['companies','data_sources','financial_reports','facts','update_log'] LOOP
+              t := 'beleggen_v5.' || t;
+              IF NOT has_table_privilege(t,'SELECT') OR NOT has_table_privilege(t,'INSERT')
+                OR has_table_privilege(t,'DELETE,UPDATE,TRUNCATE') OR NOT EXISTS (SELECT 1 FROM pg_class WHERE oid=t::regclass AND relrowsecurity AND NOT pg_has_role(relowner,'USAGE'))
+              THEN RAISE EXCEPTION 'Controle mislukt voor %',t; END IF;
+            END LOOP;
+          END $$;
+          SELECT current_user, '5 tabellen gecontroleerd' AS status;
+          SQL
+      - name: Lees DPZ uit SEC Company Facts
+        env:
+          SEC_EMAIL: ${{ secrets.SEC_EMAIL }}
+        run: |
+          set -eu
+          test -n "$SEC_EMAIL" || { echo "SEC_EMAIL ontbreekt"; exit 1; }
+          curl -fsS --retry 2 --max-time 60 -A "FinancialData $SEC_EMAIL" \
+            https://data.sec.gov/api/xbrl/companyfacts/CIK0001286681.json -o dpz.json
+          python3 - <<'PY'
+          import json,re,datetime as dt
+          from pathlib import Path
+          from decimal import Decimal
+          d=json.loads(Path('dpz.json').read_text(),parse_float=Decimal)
+          if int(d['cik'])!=1286681 or 'domino' not in d['entityName'].lower():
+              raise ValueError('Verkeerd bedrijf')
+          tag='EarningsPerShareDiluted'
+          candidates={}
+          for x in d['facts']['us-gaap'][tag]['units']['USD/shares']:
+              if x['form']!='10-K' or x.get('fp')!='FY' or not x.get('start'): continue
+              start,end,filed=[dt.date.fromisoformat(x[k]) for k in ('start','end','filed')]
+              fy=int(x['fy'])
+              if not 350 <= (end-start).days <= 375 or not 0 <= (filed-end).days <= 180: continue
+              if not dt.date(fy,12,15)<=end<=dt.date(fy+1,1,15): continue
+              acc=x['accn']
+              val=Decimal(x['val'])
+              if not re.fullmatch('[0-9]{10}-[0-9]{2}-[0-9]{6}',acc) or not val.is_finite() or abs(val)>10000:
+                  raise ValueError('Ongeldige bronwaarde')
+              candidates.setdefault((fy,start,end,filed,acc),set()).add(val)
+          if not candidates: raise ValueError('Geen volledig DPZ-boekjaar gevonden')
+          key=max(candidates)
+          fy,start,end,filed,acc=key
+          if sum(k[0]==fy for k in candidates)!=1 or len(candidates[key])!=1:
+              raise ValueError('Meerdere rapporten of waarden. Import geblokkeerd')
+          eps=next(iter(candidates[key]))
+          print(f'DPZ FY {fy} | {start} t/m {end} | diluted EPS {eps} USD | {acc}')
+          # Alleen gevalideerde getallen, ISO-datums en een gecontroleerd accessionnummer.
+          Path('pilot.sql').write_text(f"""
+          BEGIN;
+          SET LOCAL search_path=pg_catalog,beleggen_v5;
+          SET LOCAL statement_timeout='30s';
+          DO $pilot$
+          DECLARE c bigint; s bigint; r bigint; n int; v numeric;
+          BEGIN
+            INSERT INTO companies(name,cik,country) VALUES ('Domino''s Pizza, Inc.','0001286681','US') ON CONFLICT(cik) DO NOTHING;
+            SELECT id INTO STRICT c FROM companies WHERE cik='0001286681';
+            INSERT INTO data_sources(publisher,url,version_key)
+              VALUES ('SEC','https://data.sec.gov/api/xbrl/companyfacts/CIK0001286681.json','{acc}') ON CONFLICT(url,version_key) DO NOTHING;
+            SELECT id INTO STRICT s FROM data_sources WHERE url='https://data.sec.gov/api/xbrl/companyfacts/CIK0001286681.json' AND version_key='{acc}' AND publisher='SEC';
+            INSERT INTO financial_reports(company_id,source_id,form,fiscal_year,period,start_date,end_date,published_at,accounting_standard)
+              VALUES(c,s,'10-K',{fy},'FY','{start}','{end}','{filed} 23:59:59 America/New_York','US-GAAP') ON CONFLICT DO NOTHING;
+            SELECT id INTO STRICT r FROM financial_reports WHERE company_id=c AND source_id=s AND form='10-K' AND fiscal_year={fy} AND period='FY' AND start_date='{start}' AND end_date='{end}';
+            FOR i IN 1..2 LOOP
+              INSERT INTO facts(report_id,section,metric,definition_version,source_tag,amount,unit,currency,quality,method)
+              VALUES(r,'income','DilutedEPS','1','us-gaap:EarningsPerShareDiluted',{eps:f},'USD/shares','USD','Official','10-K as filed, no later split adjustment. Filing date only, timestamp set to end of filing day ET.')
+              ON CONFLICT DO NOTHING;
+              GET DIAGNOSTICS n = ROW_COUNT;
+              IF i=2 AND n<>0 THEN RAISE EXCEPTION 'Dubbele invoer'; END IF;
+              SELECT normalized INTO STRICT v FROM facts WHERE report_id=r AND section='income' AND metric='DilutedEPS' AND definition_version='1' AND source_tag='us-gaap:EarningsPerShareDiluted' AND context_key='consolidated' AND unit='USD/shares' AND currency='USD';
+              IF v IS DISTINCT FROM {eps:f} THEN RAISE EXCEPTION 'Afwijkende EPS'; END IF;
+              RAISE NOTICE 'Poging % | nieuwe EPS-regels % | teruggelezen %',i,n,v;
+            END LOOP;
+            INSERT INTO update_log(job,status,finished_at,summary) VALUES('DPZ pilot V5.2','success',now(),jsonb_build_object('report_id',r,'accession','{acc}','EPS',v));
+          END $pilot$;
+          COMMIT;
+          """)
+          PY
+      - name: Sla op en controleer dubbele invoer
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          set -eu
+          psql -X -w -v ON_ERROR_STOP=1 -f pilot.sql
+          echo "KLAAR V5.2 | DPZ | 1 EPS-waarde gecontroleerd"
