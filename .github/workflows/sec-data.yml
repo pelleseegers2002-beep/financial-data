@@ -1,0 +1,59 @@
+name: SEC Financial Data
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sec-financial-data
+  cancel-in-progress: false
+
+jobs:
+  update-sec:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download SEC data
+        env:
+          SEC_EMAIL: ${{ secrets.SEC_EMAIL }}
+        run: |
+          set -e
+          mkdir -p data/sec
+
+          curl --fail --silent --show-error \
+            --retry 2 --max-time 120 \
+            -A "FinancialData ${SEC_EMAIL}" \
+            -H "Accept: application/json" \
+            "https://data.sec.gov/api/xbrl/companyfacts/CIK0001286681.json" \
+            -o /tmp/DPZ.json
+
+          python3 -c "
+          import json
+          with open('/tmp/DPZ.json') as f:
+              d = json.load(f)
+          assert int(d['cik']) == 1286681
+          assert 'us-gaap' in d['facts']
+          print('Company:', d['entityName'])
+          print('US-GAAP fields:', len(d['facts']['us-gaap']))
+          "
+
+          mv /tmp/DPZ.json data/sec/DPZ.json
+
+      - name: Save updated data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/sec/
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update SEC financial data"
+            git push
+          fi
